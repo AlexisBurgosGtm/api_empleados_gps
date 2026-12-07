@@ -9,7 +9,7 @@ const gpsRoutes = require('./routes/gps');
 const empresasRoutes = require('./routes/empresas');
 const empleadosRoutes = require('./routes/empleados');
 const { getPool } = require('./db');
-const { adminBasicAuth, envInt, rateLimit, securityHeaders } = require('./security');
+const { adminBasicAuth, envInt, getMapConfig, rateLimit, securityHeaders } = require('./security');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -19,6 +19,14 @@ app.set('trust proxy', envInt('TRUST_PROXY_HOPS', 1));
 app.disable('x-powered-by');
 app.use(securityHeaders);
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '1mb' }));
+// Configuracion del mapa del panel (proveedor de teselas y alternativa), desde variables de entorno.
+app.get('/config/map.js', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/javascript');
+  const json = JSON.stringify(getMapConfig()).replace(/</g, '\\u003c');
+  res.send(`window.SALES_TRACK_MAP = ${json};`);
+});
+
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 const MINUTE = 60 * 1000;

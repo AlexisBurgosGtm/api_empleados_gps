@@ -39,3 +39,16 @@ node test/run-sql.js test/local-schema.sql   # DB_NAME=master
 DB_NAME=gps_local node test/run-sql.js sql/003_empleados_gps_indice.sql
 DB_SERVER=127.0.0.1 DB_USER=sa DB_PASSWORD=... DB_NAME=gps_local JWT_SECRET=x node test/smoke.js
 ```
+
+
+## Mapa del panel (teselas)
+OpenStreetMap bloquea las teselas que llegan **sin encabezado `Referer`** (responde HTTP 200 con una imagen "403 Access blocked").
+La politica de OSM dice: *"Do not set a restrictive Referrer-Policy that prevents the Referer header being sent on requests to tile.openstreetmap.org"*.
+Por eso el servidor envia `Referrer-Policy: strict-origin-when-cross-origin` (antes `same-origin`, que quitaba el Referer hacia otros dominios) y Leaflet crea las teselas con `referrerPolicy: 'strict-origin-when-cross-origin'`.
+
+- El panel lee la configuracion del mapa desde `/config/map.js` (`window.SALES_TRACK_MAP`), generada con variables de entorno.
+- Por defecto: OpenStreetMap `https://tile.openstreetmap.org/{z}/{x}/{y}.png` con atribucion "(c) OpenStreetMap contributors".
+- Alternativa automatica: **Esri World Street Map** (no pide clave). Si OSM devuelve su imagen de bloqueo (se reconoce por su "huella" visual) o fallan varias teselas, el panel cambia solo a Esri.
+- CARTO exige clave desde el 25-sep-2026 (sin clave muestra "API KEY REQUIRED"): `TILE_PROVIDER=carto` + `TILE_API_KEY=...`.
+- Variables: ver `.env.example` (`TILE_PROVIDER`, `TILE_URL`, `TILE_ATTRIBUTION`, `TILE_API_KEY`, `TILE_FALLBACK_PROVIDER`, `TILE_FALLBACK_URL`, `CSP_ENABLED`).
+- Se agrega `Content-Security-Policy` que permite los CDN usados (jsDelivr, unpkg) y los servidores de teselas configurados. `CSP_ENABLED=false` la desactiva.

@@ -4,8 +4,162 @@ const crypto = require('crypto');
 const securityHeaders = (_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  res.setHeader('Referrer-Policy', 'same-origin');
+  // OSM exige que las peticiones de teselas lleven Referer (el origen). 'same-origin' lo quitaba
+  // en peticiones a otros dominios y OSM respondia con su imagen "403 Access blocked".
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  applyCsp(res);
   next();
+};
+
+/* ---------- Mapas base (Leaflet) ---------- */
+const OSM_ATTRIBUTION =
+  '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors';
+const CARTO_ATTRIBUTION = `${OSM_ATTRIBUTION} &copy; <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>`;
+const ESRI_ATTRIBUTION =
+  'Tiles &copy; Esri &mdash; Source: Esri, DeLorme, NAVTEQ, USGS, Intermap, iPC, NRCAN, Esri Japan, METI, Esri China (Hong Kong), Esri (Thailand), TomTom, 2012';
+
+const MAP_PRESETS = {
+  osm: {
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: OSM_ATTRIBUTION,
+    subdomains: 'abc',
+    maxZoom: 19,
+  },
+  // CARTO exige una clave desde el 25-sep-2026: usar con TILE_API_KEY (se agrega ?key=...).
+  carto: {
+    url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+    attribution: CARTO_ATTRIBUTION,
+    subdomains: 'abcd',
+    maxZoom: 20,
+  },
+  // Esri World Street Map: no pide clave para este uso basico. OJO: el orden es {z}/{y}/{x}.
+  esri: {
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+    attribution: ESRI_ATTRIBUTION,
+    subdomains: 'abc',
+    maxZoom: 19,
+  },
+};
+
+const tileOrigin = (url) => {
+  try {
+    // {s} es un subdominio; se quita para obtener el host base.
+    return new URL(url.replace('{s}.', '')).origin;
+  } catch {
+    return null;
+  }
+};
+
+const withApiKey = (url, key) => {
+  if (!key || /[?&]key=/.test(url)) {
+    return url;
+  }
+  return `${url}${url.includes('?') ? '&' : '?'}key=${encodeURIComponent(key)}`;
+};
+
+/**
+ * Configuracion del mapa que usa el panel (window.SALES_TRACK_MAP).
+ * TILE_PROVIDER: osm (por defecto) | esri | carto (carto necesita TILE_API_KEY).
+ * TILE_URL / TILE_ATTRIBUTION / TILE_SUBDOMAINS / TILE_MAX_ZOOM sobrescriben el proveedor elegido.
+ * TILE_API_KEY: clave que se agrega como ?key= a la URL principal (p. ej. CARTO).
+ * TILE_FALLBACK_PROVIDER: osm | esri | carto. Mapa alternativo si el principal falla o OSM
+ *   devuelve su imagen "Access blocked". Por defecto "esri" cuando el principal es OSM; "none" lo desactiva.
+ * TILE_FALLBACK_URL / TILE_FALLBACK_ATTRIBUTION / TILE_FALLBACK_API_KEY: alternativa personalizada.
+ */
+const getMapConfig = () => {
+  const env = process.env;
+  const providerName = String(env.TILE_PROVIDER || 'osm').trim().toLowerCase();
+  const preset = MAP_PRESETS[providerName] || MAP_PRESETS.osm;
+
+  const primary = {
+    url: withApiKey((env.TILE_URL || '').trim() || preset.url, (env.TILE_API_KEY || '').trim()),
+    attribution: (env.TILE_ATTRIBUTION || '').trim() || preset.attribution,
+    subdomains: (env.TILE_SUBDOMAINS || '').trim() || preset.subdomains,
+    maxZoom: envInt('TILE_MAX_ZOOM', preset.maxZoom),
+  };
+
+  let fallback = null;
+  const fallbackUrl = (env.TILE_FALLBACK_URL || '').trim();
+  const fallbackProvider = String(env.TILE_FALLBACK_PROVIDER || '').trim().toLowerCase();
+
+  if (fallbackProvider === 'none' || fallbackUrl.toLowerCase() === 'none') {
+    fallback = null;
+  } else if (fallbackUrl) {
+    fallback = {
+      url: withApiKey(fallbackUrl, (env.TILE_FALLBACK_API_KEY || '').trim()),
+      attribution: (env.TILE_FALLBACK_ATTRIBUTION || '').trim() || OSM_ATTRIBUTION,
+      subdomains: (env.TILE_FALLBACK_SUBDOMAINS || '').trim() || 'abc',
+      maxZoom: envInt('TILE_FALLBACK_MAX_ZOOM', 19),
+    };
+  } else {
+    const name = fallbackProvider || (primary.url.startsWith(MAP_PRESETS.osm.url) ? 'esri' : 'none');
+    const fallbackPreset = MAP_PRESETS[name];
+    if (fallbackPreset) {
+      fallback = {
+        ...fallbackPreset,
+        url: withApiKey(fallbackPreset.url, (env.TILE_FALLBACK_API_KEY || '').trim()),
+      };
+    }
+  }
+
+  if (fallback && fallback.url === primary.url) {
+    fallback = null;
+  }
+
+  return { primary, fallback };
+};
+
+/* ---------- Content-Security-Policy ---------- */
+/** Origen de una URL de teselas, con comodin si usa subdominios ({s}). */
+const tileSources = (layer) => {
+  if (!layer) {
+    return [];
+  }
+  const origin = tileOrigin(layer.url);
+  if (!origin) {
+    return [];
+  }
+  if (!layer.url.includes('{s}')) {
+    return [origin];
+  }
+  const match = origin.match(/^(https?:\/\/)([^/]+)$/);
+  if (!match) {
+    return [origin];
+  }
+  const hostParts = match[2].split('.');
+  const base = hostParts.length > 2 ? hostParts.slice(1).join('.') : match[2];
+  return [origin, `${match[1]}*.${base}`];
+};
+
+const buildCsp = () => {
+  const { primary, fallback } = getMapConfig();
+  const sources = [...new Set(["'self'", 'data:', 'blob:', 'https://unpkg.com', ...tileSources(primary), ...tileSources(fallback)])];
+
+  return [
+    "default-src 'self'",
+    "script-src 'self' https://cdn.jsdelivr.net https://unpkg.com",
+    // Leaflet y SweetAlert2 escriben estilos en linea en los elementos.
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com",
+    "font-src 'self' data: https://cdn.jsdelivr.net",
+    `img-src ${sources.join(' ')}`,
+    "connect-src 'self'",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+  ].join('; ');
+};
+
+const cspDisabled = () =>
+  ['off', 'false', '0', 'none'].includes(String(process.env.CSP_ENABLED ?? 'true').trim().toLowerCase());
+
+/** Agrega la CSP a los encabezados de seguridad (se desactiva con CSP_ENABLED=false). */
+const applyCsp = (res) => {
+  if (!cspDisabled()) {
+    res.setHeader('Content-Security-Policy', buildCsp());
+  }
 };
 
 /* ---------- Rate limit en memoria (ventana fija por IP) ---------- */
@@ -163,6 +317,8 @@ const safeEqual = (a, b) => {
 
 module.exports = {
   securityHeaders,
+  getMapConfig,
+  applyCsp,
   rateLimit,
   envInt,
   signDeviceToken,
