@@ -1,8 +1,8 @@
 import { escapeHtml } from '../core/utils.js';
 
-export const createEmployeeIcon = (empleado, fecha, hora) =>
+export const createEmployeeIcon = (empleado, fecha, hora, presence = '') =>
   L.divIcon({
-    className: 'employee-marker',
+    className: `employee-marker ${presence ? `presence-${presence}` : ''}`,
     html: `
       <div class="employee-marker-wrap">
         <div class="employee-label">
@@ -113,3 +113,17 @@ export const fitMarkers = (map, bounds) => {
   }
   setTimeout(() => map.invalidateSize(), 100);
 };
+
+/** Marcador de inicio / fin del recorrido. */
+export const createEndpointIcon = (kind, hora) =>
+  L.divIcon({
+    className: 'route-endpoint',
+    html: `
+      <div class="route-endpoint-wrap route-endpoint-${kind}">
+        <div class="route-endpoint-label">${kind === 'start' ? 'Inicio' : 'Fin'} · ${escapeHtml(hora)}</div>
+        <div class="route-endpoint-pin"><i class="fa-solid ${kind === 'start' ? 'fa-play' : 'fa-flag-checkered'}"></i></div>
+      </div>
+    `,
+    iconSize: [26, 26],
+    iconAnchor: [13, 13],
+  });

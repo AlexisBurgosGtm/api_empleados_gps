@@ -9,12 +9,33 @@ const gpsRoutes = require('./routes/gps');
 const empresasRoutes = require('./routes/empresas');
 const empleadosRoutes = require('./routes/empleados');
 const { getPool } = require('./db');
+const { adminBasicAuth, envInt, rateLimit, securityHeaders } = require('./security');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json());
+// Render (y otros) ponen un proxy delante: necesario para req.ip real en el rate limit.
+app.set('trust proxy', envInt('TRUST_PROXY_HOPS', 1));
+app.disable('x-powered-by');
+app.use(securityHeaders);
+app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '1mb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
+
+const MINUTE = 60 * 1000;
+// Muchos telefonos pueden compartir IP (NAT del operador): limites generosos y configurables.
+const gpsLimiter = rateLimit({ name: 'gps', windowMs: MINUTE, max: envInt('RATE_LIMIT_GPS_PER_MIN', 1200) });
+const verifyLimiter = rateLimit({ name: 'verify', windowMs: MINUTE, max: envInt('RATE_LIMIT_VERIFY_PER_MIN', 120) });
+const loginLimiter = rateLimit({
+  name: 'login',
+  windowMs: 15 * MINUTE,
+  max: envInt('RATE_LIMIT_LOGIN_PER_15MIN', 20),
+  message: 'Demasiados intentos de inicio de sesion. Espere 15 minutos.',
+});
+
+app.use('/api/auth/login', loginLimiter);
+app.use('/api/gps', gpsLimiter);
+app.use('/api/empresas/verify', verifyLimiter);
+app.use('/api/empleados/verify', verifyLimiter);
 
 app.use('/api/auth', authRoutes);
 app.use('/api/tracking', trackingRoutes);
@@ -26,7 +47,9 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/admin/registros', async (_req, res) => {
+// Antes era publica (exponia los ultimos 100 puntos de TODAS las empresas).
+// Ahora requiere ADMIN_USER / ADMIN_PASSWORD (HTTP Basic); sin esas variables responde 404.
+app.get('/admin/registros', adminBasicAuth, async (_req, res) => {
   try {
     const pool = await getPool();
     const result = await pool.request().query(`
@@ -64,9 +87,24 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ message: 'Ruta no encontrada' });
 });
 
-app.listen(PORT, () => {
-  console.log(`Servidor en http://localhost:${PORT}`);
+// JSON invalido o cuerpo demasiado grande -> respuesta JSON clara (antes: HTML de Express).
+app.use((error, _req, res, next) => {
+  if (error?.type === 'entity.too.large') {
+    return res.status(413).json({ message: 'Solicitud demasiado grande' });
+  }
+  if (error?.type === 'entity.parse.failed') {
+    return res.status(400).json({ message: 'JSON invalido' });
+  }
+  return next(error);
 });
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Servidor en http://localhost:${PORT}`);
+  });
+}
+
+module.exports = app;
 
 const escapeHtml = (value) =>
   String(value ?? '')

@@ -2,6 +2,7 @@ const express = require('express');
 const { sql, getPool } = require('../db');
 const { authMiddleware } = require('../middleware/auth');
 const { rootOnly } = require('../middleware/rootOnly');
+const { signDeviceToken } = require('../security');
 
 const router = express.Router();
 
@@ -61,13 +62,23 @@ router.get('/verify/:empnit/:codigo', async (req, res) => {
 
     const activo = normalizeHabilitado(empleado.HABILITADO) === 'SI';
 
-    return res.json({
+    const body = {
       empnit,
       codigo,
       empleado: empleado.EMPLEADO,
       activo,
       message: activo ? 'Empleado habilitado' : 'Empleado no habilitado',
-    });
+    };
+
+    // Campo nuevo (las apps 1.0/1.1 lo ignoran): token del dispositivo para enviar GPS.
+    if (activo) {
+      const token = signDeviceToken(codigo);
+      if (token) {
+        body.token = token;
+      }
+    }
+
+    return res.json(body);
   } catch (error) {
     console.error('Error verificando empleado:', error);
     return res.status(500).json({ message: 'Error al verificar empleado', activo: false });
